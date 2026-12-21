@@ -202,8 +202,8 @@ impl<F: Field> Polynomial<F> {
             }
         }
 
-        // The twiddle factors are powers of a root of unity, which is public, so they're computed
-        // with variable-time exponentiations.
+        // The exponents of the twiddle factors depend only on the size of the transform, which its
+        // running time reveals anyway, so they're computed with variable-time exponentiations.
         let mut m = 1;
         for _ in 0..log_n {
             let step = m * 2;
@@ -253,7 +253,6 @@ impl<F: Field> Polynomial<F> {
         let s = F::BaseField::S;
         assert!(k <= s);
         let exponent = 1u64 << (s - k);
-        // Roots of unity are public, so there's no need for a constant-time exponentiation.
         F::BaseField::ROOT_OF_UNITY.pow_u64_vartime(exponent)
     }
 
@@ -656,8 +655,8 @@ impl<F: ThreeAdicField> Polynomial<F> {
             }
         }
 
-        // The twiddle factors are powers of a root of unity, which is public, so they're computed
-        // with variable-time exponentiations.
+        // The exponents of the twiddle factors depend only on the size of the transform, which its
+        // running time reveals anyway, so they're computed with variable-time exponentiations.
         let omega3 = omega.pow_small_vartime(n / 3);
         let omega3_square = omega3.square();
 
@@ -703,7 +702,6 @@ impl<F: ThreeAdicField> Polynomial<F> {
         let k = utils::ilog3(n);
         assert!(k <= F::T);
         let exponent = 3u64.pow((F::T - k) as u32);
-        // Roots of unity are public, so there's no need for a constant-time exponentiation.
         F::THREE_ADIC_ROOT_OF_UNITY.pow_u64_vartime(exponent)
     }
 
