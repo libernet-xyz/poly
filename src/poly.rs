@@ -202,10 +202,12 @@ impl<F: Field> Polynomial<F> {
             }
         }
 
+        // The twiddle factors are powers of a root of unity, which is public, so they're computed
+        // with variable-time exponentiations.
         let mut m = 1;
         for _ in 0..log_n {
             let step = m * 2;
-            let wm = omega.pow_small(n / step);
+            let wm = omega.pow_small_vartime(n / step);
             let mut w = F::BaseField::ONE;
             for k in 0..m {
                 for j in (k..n).step_by(step) {
@@ -251,7 +253,8 @@ impl<F: Field> Polynomial<F> {
         let s = F::BaseField::S;
         assert!(k <= s);
         let exponent = 1u64 << (s - k);
-        F::BaseField::ROOT_OF_UNITY.pow_u64(exponent)
+        // Roots of unity are public, so there's no need for a constant-time exponentiation.
+        F::BaseField::ROOT_OF_UNITY.pow_u64_vartime(exponent)
     }
 
     /// Interpolates a polynomial that encodes an ordered list of values.
@@ -653,13 +656,15 @@ impl<F: ThreeAdicField> Polynomial<F> {
             }
         }
 
-        let omega3 = omega.pow_small(n / 3);
+        // The twiddle factors are powers of a root of unity, which is public, so they're computed
+        // with variable-time exponentiations.
+        let omega3 = omega.pow_small_vartime(n / 3);
         let omega3_square = omega3.square();
 
         let mut m = 1;
         for _ in 0..log_n {
             let step = m * 3;
-            let wm = omega.pow_small(n / step);
+            let wm = omega.pow_small_vartime(n / step);
             let mut w = F::ONE;
             let mut w2 = F::ONE;
             for k in 0..m {
@@ -698,7 +703,8 @@ impl<F: ThreeAdicField> Polynomial<F> {
         let k = utils::ilog3(n);
         assert!(k <= F::T);
         let exponent = 3u64.pow((F::T - k) as u32);
-        F::THREE_ADIC_ROOT_OF_UNITY.pow_u64(exponent)
+        // Roots of unity are public, so there's no need for a constant-time exponentiation.
+        F::THREE_ADIC_ROOT_OF_UNITY.pow_u64_vartime(exponent)
     }
 
     /// Interpolates a polynomial that encodes an ordered list of values.
