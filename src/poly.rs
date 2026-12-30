@@ -629,8 +629,7 @@ impl<F: Field> Polynomial<F> {
     /// Running time: O(M*log(N)), with N being the degree bound of the polynomial.
     pub fn lde2(self, m: usize) -> Vec<F> {
         assert!(self.coefficients.len() < m);
-        let extender =
-            LowDegreeExtender2::<F>::with_shift(self.degree_bound(), m, F::BaseField::ONE);
+        let extender = LowDegreeExtender2::<F>::new(self.degree_bound(), m, F::BaseField::ONE);
         let mut data = vec![F::ZERO; m];
         extender
             .extend_one(&self)
@@ -852,7 +851,7 @@ impl<F: ThreeAdicField> Polynomial<F> {
     /// Running time: O(M*log(N)), with N being the degree bound of the polynomial.
     pub fn lde3(self, m: usize) -> Vec<F> {
         assert!(self.coefficients.len() < m);
-        let extender = LowDegreeExtender3::<F>::with_shift(self.degree_bound(), m, F::ONE);
+        let extender = LowDegreeExtender3::<F>::new(self.degree_bound(), m, F::ONE);
         let mut data = vec![F::ZERO; m];
         extender
             .extend_one(&self)
@@ -1224,25 +1223,13 @@ pub struct LowDegreeExtender2<F: Field> {
 
 impl<F: Field> LowDegreeExtender2<F> {
     /// Constructs an extender for polynomials with at most `degree_bound` coefficients, evaluating
-    /// them at `domain_size` points. The shift of the evaluation domain is the
-    /// [multiplicative generator of the base field](`Field::MULTIPLICATIVE_GENERATOR`).
+    /// them at `domain_size` points. Use a `shift` of 1 for an unshifted evaluation domain.
     ///
     /// REQUIRES: `domain_size` must be a power of two greater than or equal to `degree_bound` and
-    /// less than or equal to `2^(F::BaseField::S)`.
+    /// less than or equal to `2^(F::BaseField::S)`, and `shift` must not be zero.
     ///
     /// Running time: O(M), with M being `degree_bound` rounded up to the next power of 2.
-    pub fn new(degree_bound: usize, domain_size: usize) -> Self {
-        Self::with_shift(
-            degree_bound,
-            domain_size,
-            F::BaseField::MULTIPLICATIVE_GENERATOR,
-        )
-    }
-
-    /// Same as [`Self::new`], but with a custom shift. Use 1 for an unshifted evaluation domain.
-    ///
-    /// REQUIRES: `shift` must not be zero, in addition to the requirements of [`Self::new`].
-    pub fn with_shift(degree_bound: usize, domain_size: usize, shift: F::BaseField) -> Self {
+    pub fn new(degree_bound: usize, domain_size: usize, shift: F::BaseField) -> Self {
         assert!(domain_size.is_power_of_two());
         assert!(domain_size.trailing_zeros() as usize <= F::BaseField::S);
         assert!(degree_bound <= domain_size);
@@ -1429,21 +1416,13 @@ pub struct LowDegreeExtender3<F: ThreeAdicField> {
 
 impl<F: ThreeAdicField> LowDegreeExtender3<F> {
     /// Constructs an extender for polynomials with at most `degree_bound` coefficients, evaluating
-    /// them at `domain_size` points. The shift of the evaluation domain is the
-    /// [multiplicative generator](`Field::MULTIPLICATIVE_GENERATOR`).
+    /// them at `domain_size` points. Use a `shift` of 1 for an unshifted evaluation domain.
     ///
     /// REQUIRES: `domain_size` must be a power of three greater than or equal to `degree_bound` and
-    /// less than or equal to `3^(F::T)`.
+    /// less than or equal to `3^(F::T)`, and `shift` must not be zero.
     ///
     /// Running time: O(M), with M being `degree_bound` rounded up to the next power of 3.
-    pub fn new(degree_bound: usize, domain_size: usize) -> Self {
-        Self::with_shift(degree_bound, domain_size, F::MULTIPLICATIVE_GENERATOR)
-    }
-
-    /// Same as [`Self::new`], but with a custom shift. Use 1 for an unshifted evaluation domain.
-    ///
-    /// REQUIRES: `shift` must not be zero, in addition to the requirements of [`Self::new`].
-    pub fn with_shift(degree_bound: usize, domain_size: usize, shift: F) -> Self {
+    pub fn new(degree_bound: usize, domain_size: usize, shift: F) -> Self {
         assert!(utils::is_power_of_three(domain_size));
         assert!(utils::ilog3(domain_size) <= F::T);
         assert!(degree_bound <= domain_size);
@@ -3424,11 +3403,26 @@ mod tests {
 
     #[test]
     fn test_low_degree_extender2_domain_size() {
-        assert_eq!(LowDegreeExtender2::<GL4>::new(1, 1).domain_size(), 1);
-        assert_eq!(LowDegreeExtender2::<GL4>::new(1, 8).domain_size(), 8);
-        assert_eq!(LowDegreeExtender2::<GL4>::new(3, 8).domain_size(), 8);
-        assert_eq!(LowDegreeExtender2::<GL4>::new(8, 8).domain_size(), 8);
-        assert_eq!(LowDegreeExtender2::<GL4>::new(4, 16).domain_size(), 16);
+        assert_eq!(
+            LowDegreeExtender2::<GL4>::new(1, 1, GL::ONE).domain_size(),
+            1
+        );
+        assert_eq!(
+            LowDegreeExtender2::<GL4>::new(1, 8, GL::ONE).domain_size(),
+            8
+        );
+        assert_eq!(
+            LowDegreeExtender2::<GL4>::new(3, 8, GL::ONE).domain_size(),
+            8
+        );
+        assert_eq!(
+            LowDegreeExtender2::<GL4>::new(8, 8, GL::ONE).domain_size(),
+            8
+        );
+        assert_eq!(
+            LowDegreeExtender2::<GL4>::new(4, 16, GL::ONE).domain_size(),
+            16
+        );
     }
 
     /// Constructs a batch of polynomials with the given coefficients.
@@ -3469,7 +3463,11 @@ mod tests {
 
     fn test_extend2_impl<F: Field>(degree_bound: usize, domain_size: usize, batch: &[&[u16]]) {
         let batch = make_batch::<F>(batch);
-        let extender = LowDegreeExtender2::<F>::new(degree_bound, domain_size);
+        let extender = LowDegreeExtender2::<F>::new(
+            degree_bound,
+            domain_size,
+            F::BaseField::MULTIPLICATIVE_GENERATOR,
+        );
         assert_eq!(
             extend_sorted2(&extender, &batch),
             evaluate_on_coset2(&batch, domain_size)
@@ -3527,7 +3525,7 @@ mod tests {
     #[test]
     fn test_extend2_matches_lde2() {
         let p = Polynomial::with_coefficients(vec![gl4(12), gl4(34), gl4(56), gl4(78)]);
-        let extender = LowDegreeExtender2::<GL4>::new(4, 8);
+        let extender = LowDegreeExtender2::<GL4>::new(4, 8, GL::MULTIPLICATIVE_GENERATOR);
         let rows = extend_sorted2(&extender, std::slice::from_ref(&p));
         let lde = p.shift_domain().lde2(8);
         assert_eq!(
@@ -3549,7 +3547,7 @@ mod tests {
     fn test_extend2_reuse_extender() {
         let batch1 = make_batch::<GL4>(&[&[12, 34, 56, 78]]);
         let batch2 = make_batch::<GL4>(&[&[9, 8, 7], &[6, 5]]);
-        let extender = LowDegreeExtender2::<GL4>::new(4, 8);
+        let extender = LowDegreeExtender2::<GL4>::new(4, 8, GL::MULTIPLICATIVE_GENERATOR);
         assert_eq!(
             extend_sorted2(&extender, &batch1),
             evaluate_on_coset2(&batch1, 8)
@@ -3564,7 +3562,7 @@ mod tests {
     #[should_panic]
     fn test_extend2_degree_too_high() {
         let batch = make_batch::<GL4>(&[&[1, 2, 3]]);
-        let extender = LowDegreeExtender2::<GL4>::new(2, 8);
+        let extender = LowDegreeExtender2::<GL4>::new(2, 8, GL::MULTIPLICATIVE_GENERATOR);
         let _ = extender.extend(&batch);
     }
 
@@ -3574,7 +3572,11 @@ mod tests {
         coefficients: &[u16],
     ) {
         let polynomial = make_batch::<F>(&[coefficients]).remove(0);
-        let extender = LowDegreeExtender2::<F>::new(degree_bound, domain_size);
+        let extender = LowDegreeExtender2::<F>::new(
+            degree_bound,
+            domain_size,
+            F::BaseField::MULTIPLICATIVE_GENERATOR,
+        );
         let mut values: Vec<(usize, F)> = extender.extend_one(&polynomial).collect();
         values.sort_by_key(|&(index, _)| index);
         let expected: Vec<(usize, F)> = (0..domain_size)
@@ -3629,7 +3631,7 @@ mod tests {
     #[test]
     fn test_extend_one2_matches_extend() {
         let batch = make_batch::<GL4>(&[&[12, 34, 56, 78]]);
-        let extender = LowDegreeExtender2::<GL4>::new(4, 16);
+        let extender = LowDegreeExtender2::<GL4>::new(4, 16, GL::MULTIPLICATIVE_GENERATOR);
         let values: Vec<(usize, Vec<GL4>)> = extender
             .extend_one(&batch[0])
             .map(|(index, value)| (index, vec![value]))
@@ -3642,22 +3644,14 @@ mod tests {
     #[should_panic]
     fn test_extend_one2_degree_too_high() {
         let batch = make_batch::<GL4>(&[&[1, 2, 3]]);
-        let extender = LowDegreeExtender2::<GL4>::new(2, 8);
+        let extender = LowDegreeExtender2::<GL4>::new(2, 8, GL::MULTIPLICATIVE_GENERATOR);
         let _ = extender.extend_one(&batch[0]);
-    }
-
-    #[test]
-    fn test_low_degree_extender2_default_shift() {
-        assert_eq!(
-            LowDegreeExtender2::<BS>::new(2, 8),
-            LowDegreeExtender2::<BS>::with_shift(2, 8, BS::MULTIPLICATIVE_GENERATOR)
-        );
     }
 
     fn test_extend2_with_shift_impl<F: Field>(shift: u16) {
         let shift = F::BaseField::from(shift);
         let batch = make_batch::<F>(&[&[12, 34, 56, 78]]);
-        let extender = LowDegreeExtender2::<F>::with_shift(4, 8, shift);
+        let extender = LowDegreeExtender2::<F>::new(4, 8, shift);
         let mut values: Vec<(usize, F)> = extender.extend_one(&batch[0]).collect();
         values.sort_by_key(|&(index, _)| index);
         let evaluate =
@@ -3703,13 +3697,13 @@ mod tests {
     #[test]
     #[should_panic]
     fn test_low_degree_extender2_zero_shift() {
-        LowDegreeExtender2::<BS>::with_shift(2, 8, BS::ZERO);
+        LowDegreeExtender2::<BS>::new(2, 8, BS::ZERO);
     }
 
     #[test]
     #[should_panic]
     fn test_low_degree_extender2_domain_too_small() {
-        LowDegreeExtender2::<GL4>::new(5, 4);
+        LowDegreeExtender2::<GL4>::new(5, 4, GL::MULTIPLICATIVE_GENERATOR);
     }
 
     #[test]
@@ -3868,11 +3862,26 @@ mod tests {
 
     #[test]
     fn test_low_degree_extender3_domain_size() {
-        assert_eq!(LowDegreeExtender3::<BS>::new(1, 1).domain_size(), 1);
-        assert_eq!(LowDegreeExtender3::<BS>::new(1, 9).domain_size(), 9);
-        assert_eq!(LowDegreeExtender3::<BS>::new(2, 9).domain_size(), 9);
-        assert_eq!(LowDegreeExtender3::<BS>::new(9, 9).domain_size(), 9);
-        assert_eq!(LowDegreeExtender3::<BS>::new(3, 27).domain_size(), 27);
+        assert_eq!(
+            LowDegreeExtender3::<BS>::new(1, 1, BS::ONE).domain_size(),
+            1
+        );
+        assert_eq!(
+            LowDegreeExtender3::<BS>::new(1, 9, BS::ONE).domain_size(),
+            9
+        );
+        assert_eq!(
+            LowDegreeExtender3::<BS>::new(2, 9, BS::ONE).domain_size(),
+            9
+        );
+        assert_eq!(
+            LowDegreeExtender3::<BS>::new(9, 9, BS::ONE).domain_size(),
+            9
+        );
+        assert_eq!(
+            LowDegreeExtender3::<BS>::new(3, 27, BS::ONE).domain_size(),
+            27
+        );
     }
 
     /// Runs `extender` on a batch and returns the results in ascending index order.
@@ -3900,7 +3909,8 @@ mod tests {
 
     fn test_extend3_impl(degree_bound: usize, domain_size: usize, batch: &[&[u16]]) {
         let batch = make_batch::<BS>(batch);
-        let extender = LowDegreeExtender3::<BS>::new(degree_bound, domain_size);
+        let extender =
+            LowDegreeExtender3::<BS>::new(degree_bound, domain_size, BS::MULTIPLICATIVE_GENERATOR);
         assert_eq!(
             extend_sorted3(&extender, &batch),
             evaluate_on_coset3(&batch, domain_size)
@@ -3951,7 +3961,7 @@ mod tests {
     #[test]
     fn test_extend3_matches_lde3() {
         let p = Polynomial::with_coefficients(vec![bs(12), bs(34), bs(56)]);
-        let extender = LowDegreeExtender3::<BS>::new(3, 9);
+        let extender = LowDegreeExtender3::<BS>::new(3, 9, BS::MULTIPLICATIVE_GENERATOR);
         let rows = extend_sorted3(&extender, std::slice::from_ref(&p));
         let lde = p.shift_domain().lde3(9);
         assert_eq!(
@@ -3974,7 +3984,7 @@ mod tests {
     fn test_extend3_reuse_extender() {
         let batch1 = make_batch::<BS>(&[&[12, 34, 56]]);
         let batch2 = make_batch::<BS>(&[&[9, 8], &[7, 6, 5]]);
-        let extender = LowDegreeExtender3::<BS>::new(3, 9);
+        let extender = LowDegreeExtender3::<BS>::new(3, 9, BS::MULTIPLICATIVE_GENERATOR);
         assert_eq!(
             extend_sorted3(&extender, &batch1),
             evaluate_on_coset3(&batch1, 9)
@@ -3989,13 +3999,14 @@ mod tests {
     #[should_panic]
     fn test_extend3_degree_too_high() {
         let batch = make_batch::<BS>(&[&[1, 2, 3, 4]]);
-        let extender = LowDegreeExtender3::<BS>::new(3, 9);
+        let extender = LowDegreeExtender3::<BS>::new(3, 9, BS::MULTIPLICATIVE_GENERATOR);
         let _ = extender.extend(&batch);
     }
 
     fn test_extend_one3_impl(degree_bound: usize, domain_size: usize, coefficients: &[u16]) {
         let polynomial = make_batch::<BS>(&[coefficients]).remove(0);
-        let extender = LowDegreeExtender3::<BS>::new(degree_bound, domain_size);
+        let extender =
+            LowDegreeExtender3::<BS>::new(degree_bound, domain_size, BS::MULTIPLICATIVE_GENERATOR);
         let mut values: Vec<(usize, BS)> = extender.extend_one(&polynomial).collect();
         values.sort_by_key(|&(index, _)| index);
         let expected: Vec<(usize, BS)> = (0..domain_size)
@@ -4043,7 +4054,7 @@ mod tests {
     #[test]
     fn test_extend_one3_matches_extend() {
         let batch = make_batch::<BS>(&[&[12, 34, 56]]);
-        let extender = LowDegreeExtender3::<BS>::new(3, 27);
+        let extender = LowDegreeExtender3::<BS>::new(3, 27, BS::MULTIPLICATIVE_GENERATOR);
         let values: Vec<(usize, Vec<BS>)> = extender
             .extend_one(&batch[0])
             .map(|(index, value)| (index, vec![value]))
@@ -4056,22 +4067,14 @@ mod tests {
     #[should_panic]
     fn test_extend_one3_degree_too_high() {
         let batch = make_batch::<BS>(&[&[1, 2, 3, 4]]);
-        let extender = LowDegreeExtender3::<BS>::new(3, 9);
+        let extender = LowDegreeExtender3::<BS>::new(3, 9, BS::MULTIPLICATIVE_GENERATOR);
         let _ = extender.extend_one(&batch[0]);
-    }
-
-    #[test]
-    fn test_low_degree_extender3_default_shift() {
-        assert_eq!(
-            LowDegreeExtender3::<BS>::new(3, 9),
-            LowDegreeExtender3::<BS>::with_shift(3, 9, BS::MULTIPLICATIVE_GENERATOR)
-        );
     }
 
     fn test_extend3_with_shift_impl(shift: u16) {
         let shift = BS::from(shift);
         let batch = make_batch::<BS>(&[&[12, 34, 56]]);
-        let extender = LowDegreeExtender3::<BS>::with_shift(3, 9, shift);
+        let extender = LowDegreeExtender3::<BS>::new(3, 9, shift);
         let mut values: Vec<(usize, BS)> = extender.extend_one(&batch[0]).collect();
         values.sort_by_key(|&(index, _)| index);
         let evaluate =
@@ -4115,13 +4118,13 @@ mod tests {
     #[test]
     #[should_panic]
     fn test_low_degree_extender3_zero_shift() {
-        LowDegreeExtender3::<BS>::with_shift(3, 9, BS::ZERO);
+        LowDegreeExtender3::<BS>::new(3, 9, BS::ZERO);
     }
 
     #[test]
     #[should_panic]
     fn test_low_degree_extender3_domain_too_small() {
-        LowDegreeExtender3::<BS>::new(4, 3);
+        LowDegreeExtender3::<BS>::new(4, 3, BS::MULTIPLICATIVE_GENERATOR);
     }
 
     #[test]
