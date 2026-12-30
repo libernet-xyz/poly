@@ -21,6 +21,167 @@ fn make_lagrange0<F: Field>(n: usize) -> Polynomial<F> {
     quotient * F::try_from(n).unwrap().invert_unwrap()
 }
 
+/// Moves every element of `data` to the index obtained by reversing the bits of its own, as
+/// required by the 2-adic Fast Fourier Transform.
+///
+/// REQUIRES: the length of `data` must be a power of two.
+///
+/// Running time: O(N).
+fn reverse_bits2<T>(data: &mut [T]) {
+    let n = data.len();
+    assert!(n.is_power_of_two());
+    let log_n = n.trailing_zeros();
+    for i in 0..n {
+        let (j, _) = i.reverse_bits().overflowing_shr(usize::BITS - log_n);
+        if i < j {
+            data.swap(i, j);
+        }
+    }
+}
+
+/// Computes low-degree extensions of batches of polynomials over a two-adic evaluation domain.
+///
+/// The evaluation domain is the coset used by [`Polynomial::shift_domain`]: its i-th point is
+/// [`Polynomial::coset_element2(i, domain_size)`](`Polynomial::coset_element2`). So the extension
+/// of a polynomial `p` is the same as `p.shift_domain().lde2(domain_size)`, but computing it with
+/// this struct is faster and doesn't require keeping all the evaluations in memory.
+///
+/// Rather than running a Fast Fourier Transform as large as the domain, most of whose input would
+/// be zeros, the domain is split into smaller cosets of size M, with M being the degree bound of
+/// the polynomials rounded up to the next power of 2. Evaluating a polynomial over one of them
+/// takes a single transform of size M. All transforms have the same size, so they all use the same
+/// twiddle factors, which are computed only once and stored here.
+///
+/// The same extender can be used for any number of batches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LowDegreeExtender2<F: Field> {
+    /// The number of points of the evaluation domain, a power of 2.
+    domain_size: usize,
+
+    /// The size M of the cosets, a power of 2.
+    coset_size: usize,
+
+    /// The twiddle factors of all layers of a transform of size M, from the first to the last.
+    ///
+    /// The layer merging pairs of blocks of size `m` into blocks of size `2*m` uses the first `m`
+    /// powers of a root of unity of order `2*m`, which are stored at indices `m-1` to `2*m-2`. So
+    /// there are M-1 twiddle factors in total.
+    twiddles: Vec<F::BaseField>,
+}
+
+impl<F: Field> LowDegreeExtender2<F> {
+    /// Constructs an extender for polynomials with at most `degree_bound` coefficients, evaluating
+    /// them at `domain_size` points.
+    ///
+    /// REQUIRES: `domain_size` must be a power of two greater than or equal to `degree_bound` and
+    /// less than or equal to `2^(F::BaseField::S)`.
+    ///
+    /// Running time: O(M), with M being `degree_bound` rounded up to the next power of 2.
+    pub fn new(degree_bound: usize, domain_size: usize) -> Self {
+        assert!(domain_size.is_power_of_two());
+        assert!(domain_size.trailing_zeros() as usize <= F::BaseField::S);
+        assert!(degree_bound <= domain_size);
+        let coset_size = degree_bound.next_power_of_two();
+        let mut twiddles = Vec::with_capacity(coset_size - 1);
+        let mut m = 1;
+        while m < coset_size {
+            let wm = Polynomial::<F>::two_adic_root_of_unity(m * 2);
+            let mut w = F::BaseField::ONE;
+            for _ in 0..m {
+                twiddles.push(w);
+                w *= wm;
+            }
+            m *= 2;
+        }
+        Self {
+            domain_size,
+            coset_size,
+            twiddles,
+        }
+    }
+
+    /// Returns the number of points of the evaluation domain (always a power of 2).
+    pub fn domain_size(&self) -> usize {
+        self.domain_size
+    }
+
+    /// Same as [`Polynomial::fft2`], but uses the precomputed twiddle factors.
+    ///
+    /// REQUIRES: the length of `data` must be equal to the coset size.
+    ///
+    /// Running time: O(M*logM).
+    fn fft(&self, data: &mut [F]) {
+        assert_eq!(data.len(), self.coset_size);
+
+        reverse_bits2(data);
+
+        let mut m = 1;
+        while m < self.coset_size {
+            let step = m * 2;
+            let twiddles = &self.twiddles[(m - 1)..(step - 1)];
+            for block in data.chunks_exact_mut(step) {
+                let (lower, upper) = block.split_at_mut(m);
+                for ((x, y), &w) in lower.iter_mut().zip(upper).zip(twiddles) {
+                    let t = w * *y;
+                    let u = *x;
+                    *x = u + t;
+                    *y = u - t;
+                }
+            }
+            m = step;
+        }
+    }
+
+    /// Evaluates `polynomials` over the whole evaluation domain.
+    ///
+    /// The returned iterator yields every point of the domain exactly once, as its index and the
+    /// evaluations of all `polynomials` at that point, in the same order as `polynomials`.
+    ///
+    /// NOTE: the points are NOT yielded in ascending index order. The evaluations are computed
+    /// lazily, one coset at a time, so only M evaluations of every polynomial are kept in memory.
+    ///
+    /// REQUIRES: the [`degree_bound`](`Polynomial::degree_bound`) of every polynomial must be less
+    /// than or equal to the one the extender was constructed with, rounded up to the next power of
+    /// 2.
+    ///
+    /// Running time: O(N*logM) for every polynomial, with N being the domain size.
+    pub fn extend(&self, polynomials: &[Polynomial<F>]) -> impl Iterator<Item = (usize, Vec<F>)> {
+        let coefficients: Vec<&[F]> = polynomials
+            .iter()
+            .map(|polynomial| &polynomial.coefficients[..polynomial.degree_bound()])
+            .collect();
+        assert!(
+            coefficients
+                .iter()
+                .all(|coefficients| coefficients.len() <= self.coset_size)
+        );
+        let num_cosets = self.domain_size / self.coset_size;
+        (0..num_cosets).flat_map(move |coset| {
+            let shift = Polynomial::<F>::coset_element2(coset, self.domain_size);
+            let mut powers = Vec::with_capacity(self.coset_size);
+            let mut power = F::BaseField::ONE;
+            for _ in 0..self.coset_size {
+                powers.push(power);
+                power *= shift;
+            }
+            let evaluations: Vec<Vec<F>> = coefficients
+                .iter()
+                .map(|coefficients| {
+                    let mut data = Vec::with_capacity(self.coset_size);
+                    data.extend(coefficients.iter().zip(&powers).map(|(&c, &p)| c * p));
+                    data.resize(self.coset_size, F::ZERO);
+                    self.fft(&mut data);
+                    data
+                })
+                .collect();
+            (0..self.coset_size).map(move |i| {
+                let values = evaluations.iter().map(|values| values[i]).collect();
+                (coset + i * num_cosets, values)
+            })
+        })
+    }
+}
+
 /// A polynomial expressed as an array of scalar coefficients in ascending degree order (i.e. the
 /// first coefficient is the constant term).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -195,12 +356,7 @@ impl<F: Field> Polynomial<F> {
         let log_n = n.trailing_zeros();
         assert!(log_n as usize <= F::BaseField::S);
 
-        for i in 0..n {
-            let (j, _) = i.reverse_bits().overflowing_shr(usize::BITS - log_n);
-            if i < j {
-                data.swap(i, j);
-            }
-        }
+        reverse_bits2(data);
 
         // The exponents of the twiddle factors depend only on the size of the transform, which its
         // running time reveals anyway, so they're computed with variable-time exponentiations.
@@ -2940,6 +3096,158 @@ mod tests {
                 p.evaluate_on_two_adic_domain(3, 4),
             ]
         );
+    }
+
+    #[test]
+    fn test_low_degree_extender2_domain_size() {
+        assert_eq!(LowDegreeExtender2::<GL4>::new(1, 1).domain_size(), 1);
+        assert_eq!(LowDegreeExtender2::<GL4>::new(1, 8).domain_size(), 8);
+        assert_eq!(LowDegreeExtender2::<GL4>::new(3, 8).domain_size(), 8);
+        assert_eq!(LowDegreeExtender2::<GL4>::new(8, 8).domain_size(), 8);
+        assert_eq!(LowDegreeExtender2::<GL4>::new(4, 16).domain_size(), 16);
+    }
+
+    /// Constructs a batch of polynomials with the given coefficients.
+    fn make_batch<F: Field>(batch: &[&[u16]]) -> Vec<Polynomial<F>> {
+        batch
+            .iter()
+            .map(|coefficients| {
+                Polynomial::with_coefficients(coefficients.iter().copied().map(F::from).collect())
+            })
+            .collect()
+    }
+
+    /// Runs `extender` on a batch and returns the results in ascending index order.
+    fn extend_sorted<F: Field>(
+        extender: &LowDegreeExtender2<F>,
+        batch: &[Polynomial<F>],
+    ) -> Vec<(usize, Vec<F>)> {
+        let mut rows: Vec<(usize, Vec<F>)> = extender.extend(batch).collect();
+        rows.sort_by_key(|&(index, _)| index);
+        rows
+    }
+
+    /// Computes the results expected from [`extend_sorted`] without using any FFTs.
+    fn evaluate_on_coset<F: Field>(
+        batch: &[Polynomial<F>],
+        domain_size: usize,
+    ) -> Vec<(usize, Vec<F>)> {
+        (0..domain_size)
+            .map(|index| {
+                let values = batch
+                    .iter()
+                    .map(|p| p.evaluate_on_two_adic_coset(index, domain_size))
+                    .collect();
+                (index, values)
+            })
+            .collect()
+    }
+
+    fn test_extend2_impl<F: Field>(degree_bound: usize, domain_size: usize, batch: &[&[u16]]) {
+        let batch = make_batch::<F>(batch);
+        let extender = LowDegreeExtender2::<F>::new(degree_bound, domain_size);
+        assert_eq!(
+            extend_sorted(&extender, &batch),
+            evaluate_on_coset(&batch, domain_size)
+        );
+    }
+
+    fn test_extend2_all_fields(degree_bound: usize, domain_size: usize, batch: &[&[u16]]) {
+        test_extend2_impl::<BS>(degree_bound, domain_size, batch);
+        test_extend2_impl::<GL>(degree_bound, domain_size, batch);
+        test_extend2_impl::<GL4>(degree_bound, domain_size, batch);
+    }
+
+    #[test]
+    fn test_extend2_one_polynomial() {
+        test_extend2_all_fields(1, 1, &[&[42]]);
+        test_extend2_all_fields(1, 4, &[&[42]]);
+        test_extend2_all_fields(2, 2, &[&[12, 34]]);
+        test_extend2_all_fields(2, 16, &[&[12, 34]]);
+        test_extend2_all_fields(4, 8, &[&[12, 34, 56, 78]]);
+        test_extend2_all_fields(8, 8, &[&[1, 2, 3, 4, 5, 6, 7, 8]]);
+        test_extend2_all_fields(8, 32, &[&[1, 2, 3, 4, 5, 6, 7, 8]]);
+    }
+
+    #[test]
+    fn test_extend2_many_polynomials() {
+        test_extend2_all_fields(4, 16, &[&[12, 34, 56, 78], &[9, 8, 7, 6], &[1, 2, 3, 4]]);
+    }
+
+    #[test]
+    fn test_extend2_different_degrees() {
+        test_extend2_all_fields(4, 16, &[&[], &[42], &[12, 34], &[1, 2, 3], &[9, 8, 7, 6]]);
+    }
+
+    #[test]
+    fn test_extend2_degree_bound_not_a_power_of_two() {
+        test_extend2_all_fields(3, 16, &[&[1, 2, 3], &[12, 34]]);
+        test_extend2_all_fields(5, 16, &[&[1, 2, 3, 4, 5], &[12, 34]]);
+    }
+
+    #[test]
+    fn test_extend2_zero_degree_bound() {
+        test_extend2_all_fields(0, 4, &[&[], &[0, 0]]);
+    }
+
+    #[test]
+    fn test_extend2_trailing_zeros() {
+        test_extend2_all_fields(2, 8, &[&[12, 34, 0, 0, 0], &[0, 0, 0, 0, 0, 0, 0, 0, 0]]);
+    }
+
+    #[test]
+    fn test_extend2_no_polynomials() {
+        test_extend2_all_fields(2, 4, &[]);
+    }
+
+    #[test]
+    fn test_extend2_matches_lde2() {
+        let p = Polynomial::with_coefficients(vec![gl4(12), gl4(34), gl4(56), gl4(78)]);
+        let extender = LowDegreeExtender2::<GL4>::new(4, 8);
+        let rows = extend_sorted(&extender, std::slice::from_ref(&p));
+        let lde = p.shift_domain().lde2(8);
+        assert_eq!(
+            rows,
+            vec![
+                (0, vec![lde[0]]),
+                (1, vec![lde[1]]),
+                (2, vec![lde[2]]),
+                (3, vec![lde[3]]),
+                (4, vec![lde[4]]),
+                (5, vec![lde[5]]),
+                (6, vec![lde[6]]),
+                (7, vec![lde[7]]),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_extend2_reuse_extender() {
+        let batch1 = make_batch::<GL4>(&[&[12, 34, 56, 78]]);
+        let batch2 = make_batch::<GL4>(&[&[9, 8, 7], &[6, 5]]);
+        let extender = LowDegreeExtender2::<GL4>::new(4, 8);
+        assert_eq!(
+            extend_sorted(&extender, &batch1),
+            evaluate_on_coset(&batch1, 8)
+        );
+        assert_eq!(
+            extend_sorted(&extender, &batch2),
+            evaluate_on_coset(&batch2, 8)
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_extend2_degree_too_high() {
+        let batch = make_batch::<GL4>(&[&[1, 2, 3]]);
+        let extender = LowDegreeExtender2::<GL4>::new(2, 8);
+        let _ = extender.extend(&batch);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_low_degree_extender2_domain_too_small() {
+        LowDegreeExtender2::<GL4>::new(5, 4);
     }
 
     #[test]
