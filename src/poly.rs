@@ -1198,8 +1198,8 @@ impl<'a, F: Field> Product<&'a Polynomial<F>> for Polynomial<F> {
 /// Rather than running a Fast Fourier Transform as large as the domain, most of whose input would
 /// be zeros, the domain is split into smaller cosets of size M, with M being the degree bound of
 /// the polynomials rounded up to the next power of 2. Evaluating a polynomial over one of them
-/// takes a single transform of size M. All transforms have the same size, so they all use the same
-/// twiddle factors, which are computed only once and stored here.
+/// takes a single transform of size M. All polynomials use the same twiddle factors, which are
+/// computed only once for every coset.
 ///
 /// The same extender can be used for any number of batches.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1213,7 +1213,8 @@ pub struct LowDegreeExtender2<F: Field> {
     /// The size M of the cosets, a power of 2.
     coset_size: usize,
 
-    /// The twiddle factors of all layers of a transform of size M, from the first to the last.
+    /// The twiddle factors of all layers of an unshifted transform of size M, from the first to the
+    /// last.
     ///
     /// The layer merging pairs of blocks of size `m` into blocks of size `2*m` uses the first `m`
     /// powers of a root of unity of order `2*m`, which are stored at indices `m-1` to `2*m-2`. So
@@ -1259,12 +1260,16 @@ impl<F: Field> LowDegreeExtender2<F> {
         self.domain_size
     }
 
-    /// Same as [`Polynomial::fft2`], but uses the precomputed twiddle factors.
+    /// Same as [`Polynomial::fft2`], but uses the provided twiddle factors, which must be laid out
+    /// like [`Self::twiddles`].
+    ///
+    /// With the twiddle factors of a coset (see [`Self::shifted_twiddles`]), this function
+    /// evaluates the polynomial over that coset.
     ///
     /// REQUIRES: the length of `data` must be equal to the coset size.
     ///
     /// Running time: O(M*logM).
-    fn fft(&self, data: &mut [F]) {
+    fn fft(&self, data: &mut [F], twiddles: &[F::BaseField]) {
         assert_eq!(data.len(), self.coset_size);
 
         reverse_bits(data);
@@ -1272,7 +1277,7 @@ impl<F: Field> LowDegreeExtender2<F> {
         let mut m = 1;
         while m < self.coset_size {
             let step = m * 2;
-            let twiddles = &self.twiddles[(m - 1)..(step - 1)];
+            let twiddles = &twiddles[(m - 1)..(step - 1)];
             for block in data.chunks_exact_mut(step) {
                 let (lower, upper) = block.split_at_mut(m);
                 for ((x, y), &w) in lower.iter_mut().zip(upper).zip(twiddles) {
@@ -1293,20 +1298,31 @@ impl<F: Field> LowDegreeExtender2<F> {
         self.domain_size / self.coset_size
     }
 
-    /// Returns an iterator yielding the first M powers of the shift of every coset, in order. The
-    /// shift of a coset is its first point.
-    fn shift_powers(&self) -> impl Iterator<Item = Vec<F::BaseField>> {
+    /// Returns an iterator yielding the twiddle factors of every coset, in order.
+    ///
+    /// The transform is based on the identity `P(x) = E(x^2) + x * O(x^2)`, where the twiddle
+    /// factor is `x`. The points of a coset are those of the unshifted domain multiplied by the
+    /// shift `s` of the coset, so we need to multiply the twiddle factors of the last layer by `s`,
+    /// those of the previous layer, which works on the points `x^2`, by `s^2`, and so on.
+    ///
+    /// That's more efficient than multiplying the coefficients by the powers of `s`, because all
+    /// polynomials share the twiddle factors.
+    fn shifted_twiddles(&self) -> impl Iterator<Item = Vec<F::BaseField>> {
         let omega = Polynomial::<F>::two_adic_root_of_unity(self.domain_size);
         let mut shift = self.shift;
         (0..self.num_cosets()).map(move |_| {
-            let mut powers = Vec::with_capacity(self.coset_size);
-            let mut power = F::BaseField::ONE;
-            for _ in 0..self.coset_size {
-                powers.push(power);
-                power *= shift;
+            let mut twiddles = self.twiddles.clone();
+            let mut layer_shift = shift;
+            let mut m = self.coset_size / 2;
+            while m > 0 {
+                for w in &mut twiddles[(m - 1)..(m * 2 - 1)] {
+                    *w *= layer_shift;
+                }
+                layer_shift = layer_shift.square();
+                m /= 2;
             }
             shift *= omega;
-            powers
+            twiddles
         })
     }
 
@@ -1318,14 +1334,14 @@ impl<F: Field> LowDegreeExtender2<F> {
         coefficients
     }
 
-    /// Evaluates a polynomial over a coset, given the first M powers of the shift of the latter.
+    /// Evaluates a polynomial over a coset, given the twiddle factors of the latter.
     ///
     /// Running time: O(M*logM).
-    fn evaluate_on_coset(&self, coefficients: &[F], shift_powers: &[F::BaseField]) -> Vec<F> {
+    fn evaluate_on_coset(&self, coefficients: &[F], twiddles: &[F::BaseField]) -> Vec<F> {
         let mut data = Vec::with_capacity(self.coset_size);
-        data.extend(coefficients.iter().zip(shift_powers).map(|(&c, &p)| c * p));
+        data.extend_from_slice(coefficients);
         data.resize(self.coset_size, F::ZERO);
-        self.fft(&mut data);
+        self.fft(&mut data, twiddles);
         data
     }
 
@@ -1348,12 +1364,12 @@ impl<F: Field> LowDegreeExtender2<F> {
             .map(|polynomial| self.coefficients(polynomial))
             .collect();
         let num_cosets = self.num_cosets();
-        self.shift_powers()
+        self.shifted_twiddles()
             .enumerate()
-            .flat_map(move |(coset, shift_powers)| {
+            .flat_map(move |(coset, twiddles)| {
                 let evaluations: Vec<Vec<F>> = coefficients
                     .iter()
-                    .map(|coefficients| self.evaluate_on_coset(coefficients, &shift_powers))
+                    .map(|coefficients| self.evaluate_on_coset(coefficients, &twiddles))
                     .collect();
                 (0..self.coset_size).map(move |i| {
                     let values = evaluations.iter().map(|values| values[i]).collect();
@@ -1371,10 +1387,10 @@ impl<F: Field> LowDegreeExtender2<F> {
     pub fn extend_one(&self, polynomial: &Polynomial<F>) -> impl Iterator<Item = (usize, F)> {
         let coefficients = self.coefficients(polynomial);
         let num_cosets = self.num_cosets();
-        self.shift_powers()
+        self.shifted_twiddles()
             .enumerate()
-            .flat_map(move |(coset, shift_powers)| {
-                self.evaluate_on_coset(coefficients, &shift_powers)
+            .flat_map(move |(coset, twiddles)| {
+                self.evaluate_on_coset(coefficients, &twiddles)
                     .into_iter()
                     .enumerate()
                     .map(move |(i, value)| (coset + i * num_cosets, value))
@@ -1405,7 +1421,8 @@ pub struct LowDegreeExtender3<F: ThreeAdicField> {
     /// The primitive cube root of unity used by the butterflies of all layers.
     omega3: F,
 
-    /// The twiddle factors of all layers of a transform of size M, from the first to the last.
+    /// The twiddle factors of all layers of an unshifted transform of size M, from the first to the
+    /// last.
     ///
     /// The layer merging triples of blocks of size `m` into blocks of size `3*m` uses the first `m`
     /// powers of a root of unity of order `3*m`, along with their squares. Every element is a pair
@@ -1453,12 +1470,16 @@ impl<F: ThreeAdicField> LowDegreeExtender3<F> {
         self.domain_size
     }
 
-    /// Same as [`Polynomial::fft3`], but uses the precomputed twiddle factors.
+    /// Same as [`Polynomial::fft3`], but uses the provided twiddle factors, which must be laid out
+    /// like [`Self::twiddles`].
+    ///
+    /// With the twiddle factors of a coset (see [`Self::shifted_twiddles`]), this function
+    /// evaluates the polynomial over that coset.
     ///
     /// REQUIRES: the length of `data` must be equal to the coset size.
     ///
     /// Running time: O(M*logM).
-    fn fft(&self, data: &mut [F]) {
+    fn fft(&self, data: &mut [F], twiddles: &[(F, F)]) {
         assert_eq!(data.len(), self.coset_size);
 
         reverse_trits(data);
@@ -1466,7 +1487,7 @@ impl<F: ThreeAdicField> LowDegreeExtender3<F> {
         let mut m = 1;
         while m < self.coset_size {
             let step = m * 3;
-            let twiddles = &self.twiddles[((m - 1) / 2)..((step - 1) / 2)];
+            let twiddles = &twiddles[((m - 1) / 2)..((step - 1) / 2)];
             for block in data.chunks_exact_mut(step) {
                 let (lower, rest) = block.split_at_mut(m);
                 let (middle, upper) = rest.split_at_mut(m);
@@ -1486,20 +1507,30 @@ impl<F: ThreeAdicField> LowDegreeExtender3<F> {
         self.domain_size / self.coset_size
     }
 
-    /// Returns an iterator yielding the first M powers of the shift of every coset, in order. The
-    /// shift of a coset is its first point.
-    fn shift_powers(&self) -> impl Iterator<Item = Vec<F>> {
+    /// Returns an iterator yielding the twiddle factors of every coset, in order.
+    ///
+    /// This works like [`LowDegreeExtender2::shifted_twiddles`], but the transform is based on the
+    /// identity `P(x) = A(x^3) + x * B(x^3) + x^2 * C(x^3)`. So the twiddle factors of the last
+    /// layer must be multiplied by the shift `s` of the coset and their squares by `s^2`, and `s`
+    /// must be cubed to get the shift of the previous layer.
+    fn shifted_twiddles(&self) -> impl Iterator<Item = Vec<(F, F)>> {
         let omega = Polynomial::<F>::three_adic_root_of_unity(self.domain_size);
         let mut shift = self.shift;
         (0..self.num_cosets()).map(move |_| {
-            let mut powers = Vec::with_capacity(self.coset_size);
-            let mut power = F::ONE;
-            for _ in 0..self.coset_size {
-                powers.push(power);
-                power *= shift;
+            let mut twiddles = self.twiddles.clone();
+            let mut layer_shift = shift;
+            let mut m = self.coset_size / 3;
+            while m > 0 {
+                let layer_shift_square = layer_shift.square();
+                for (w, w2) in &mut twiddles[((m - 1) / 2)..((m * 3 - 1) / 2)] {
+                    *w *= layer_shift;
+                    *w2 *= layer_shift_square;
+                }
+                layer_shift *= layer_shift_square;
+                m /= 3;
             }
             shift *= omega;
-            powers
+            twiddles
         })
     }
 
@@ -1511,14 +1542,14 @@ impl<F: ThreeAdicField> LowDegreeExtender3<F> {
         coefficients
     }
 
-    /// Evaluates a polynomial over a coset, given the first M powers of the shift of the latter.
+    /// Evaluates a polynomial over a coset, given the twiddle factors of the latter.
     ///
     /// Running time: O(M*logM).
-    fn evaluate_on_coset(&self, coefficients: &[F], shift_powers: &[F]) -> Vec<F> {
+    fn evaluate_on_coset(&self, coefficients: &[F], twiddles: &[(F, F)]) -> Vec<F> {
         let mut data = Vec::with_capacity(self.coset_size);
-        data.extend(coefficients.iter().zip(shift_powers).map(|(&c, &p)| c * p));
+        data.extend_from_slice(coefficients);
         data.resize(self.coset_size, F::ZERO);
-        self.fft(&mut data);
+        self.fft(&mut data, twiddles);
         data
     }
 
@@ -1541,12 +1572,12 @@ impl<F: ThreeAdicField> LowDegreeExtender3<F> {
             .map(|polynomial| self.coefficients(polynomial))
             .collect();
         let num_cosets = self.num_cosets();
-        self.shift_powers()
+        self.shifted_twiddles()
             .enumerate()
-            .flat_map(move |(coset, shift_powers)| {
+            .flat_map(move |(coset, twiddles)| {
                 let evaluations: Vec<Vec<F>> = coefficients
                     .iter()
-                    .map(|coefficients| self.evaluate_on_coset(coefficients, &shift_powers))
+                    .map(|coefficients| self.evaluate_on_coset(coefficients, &twiddles))
                     .collect();
                 (0..self.coset_size).map(move |i| {
                     let values = evaluations.iter().map(|values| values[i]).collect();
@@ -1564,10 +1595,10 @@ impl<F: ThreeAdicField> LowDegreeExtender3<F> {
     pub fn extend_one(&self, polynomial: &Polynomial<F>) -> impl Iterator<Item = (usize, F)> {
         let coefficients = self.coefficients(polynomial);
         let num_cosets = self.num_cosets();
-        self.shift_powers()
+        self.shifted_twiddles()
             .enumerate()
-            .flat_map(move |(coset, shift_powers)| {
-                self.evaluate_on_coset(coefficients, &shift_powers)
+            .flat_map(move |(coset, twiddles)| {
+                self.evaluate_on_coset(coefficients, &twiddles)
                     .into_iter()
                     .enumerate()
                     .map(move |(i, value)| (coset + i * num_cosets, value))
@@ -3925,6 +3956,18 @@ mod tests {
         test_extend3_impl(3, 27, &[&[12, 34, 56]]);
         test_extend3_impl(9, 9, &[&[1, 2, 3, 4, 5, 6, 7, 8, 9]]);
         test_extend3_impl(9, 81, &[&[1, 2, 3, 4, 5, 6, 7, 8, 9]]);
+    }
+
+    #[test]
+    fn test_extend3_many_layers() {
+        test_extend3_impl(
+            27,
+            81,
+            &[&[
+                12, 34, 56, 78, 90, 11, 22, 33, 44, 55, 66, 77, 88, 99, 13, 17, 19, 23, 29, 31, 37,
+                41, 43, 47, 53, 59, 61,
+            ]],
+        );
     }
 
     #[test]
